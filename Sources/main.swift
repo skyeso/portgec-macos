@@ -1,1309 +1,1416 @@
-import AppKit
-import Darwin
+import Cocoa
+import IOKit
+import DiskArbitration
+import ServiceManagement
 
-@_silgen_name("proc_pidpath")
-private func c_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+// MARK: - Theme
 
-enum ScanTab: Int {
-    case listening = 0
-    case established = 1
+enum Theme {
+    static let bgGraphite = NSColor(srgbRed: 0.075, green: 0.088, blue: 0.112, alpha: 0.98)
+    static let cardBg = NSColor(srgbRed: 0.112, green: 0.132, blue: 0.168, alpha: 1.0)
+    static let cardHoverBg = NSColor(srgbRed: 0.148, green: 0.174, blue: 0.220, alpha: 1.0)
+    static let cardBorder = NSColor(srgbRed: 0.175, green: 0.208, blue: 0.265, alpha: 1.0)
+    static let divider = NSColor(srgbRed: 0.16, green: 0.19, blue: 0.24, alpha: 1.0)
+    static let trackBg = NSColor(srgbRed: 0.19, green: 0.225, blue: 0.285, alpha: 0.75)
+    static let iceBlue = NSColor(srgbRed: 0.42, green: 0.83, blue: 1.0, alpha: 1.0)
+    static let iceBlueFill = NSColor(srgbRed: 0.42, green: 0.83, blue: 1.0, alpha: 0.14)
+    static let iceBlueBorder = NSColor(srgbRed: 0.42, green: 0.83, blue: 1.0, alpha: 0.32)
+    static let warnFill = NSColor(srgbRed: 1.0, green: 0.58, blue: 0.32, alpha: 0.95)
+    static let fsFill = NSColor(srgbRed: 0.50, green: 0.58, blue: 0.70, alpha: 0.16)
+    static let powerFill = NSColor(srgbRed: 0.55, green: 0.64, blue: 0.76, alpha: 0.16)
+    static let textPrimary = NSColor(srgbRed: 0.94, green: 0.96, blue: 0.98, alpha: 1.0)
+    static let textSecondary = NSColor(srgbRed: 0.56, green: 0.62, blue: 0.71, alpha: 1.0)
 }
 
-struct PortEntry {
-    let key: String
-    let port: Int
-    let remoteEndpoint: String // Empty for listening, "IP:Port" for established
-    let command: String
-    let pid: pid_t
-    var proto: String
-    var isPublic: Bool
-    var addresses: Set<String>
-    let execPath: String
-    let explanation: String
-    let isAppleSystem: Bool
+// MARK: - Models
+
+struct ExternalDisk: Equatable {
+    let url: URL
+    let name: String
+    let fsType: String?
+    let capacityText: String
+    let usedRatio: Double?
+    let usbEntryID: UInt64?
+    let bsdBaseName: String?
+    let deviceVendor: String?
+    let deviceModel: String?
+    var speedBadge: String?
+    var powerText: String?
 }
 
-// MARK: - Process Metadata & Dictionary Resolver
+struct USBDeviceInfo: Equatable {
+    let id: UInt64
+    let name: String
+    let vendor: String?
+    let speedBadge: String
+    let powerText: String?
+    let bsdBaseNames: Set<String>
+}
 
-enum ProcessInspector {
-    private static let procPathMaxSize: UInt32 = 4096
+// MARK: - Single Instance Guard
 
-    private static let airDropDaemons: Set<String> = [
-        "rapportd", "sharingd", "replicatord"
+func ensureSingleInstance() {
+    let bundleID = Bundle.main.bundleIdentifier ?? "com.skyeso.portgec"
+    let currentPID = ProcessInfo.processInfo.processIdentifier
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        .filter { $0.processIdentifier != currentPID }
+    if !others.isEmpty {
+        exit(0)
+    }
+}
+
+// MARK: - Hardware Scanner (Zero Polling)
+
+enum HardwareScanner {
+    private static let internalTokens = [
+        "root hub", "simulation", "vhci", "facetime", "bluetooth",
+        "apple internal", "ibridge", "touch bar", "ambient light",
+        "apple t2", "t2 bus", "headset"
     ]
 
-    private static let devServers: Set<String> = [
-        "python", "python3", "node", "ruby", "php", "go", "java",
-        "vite", "next-server", "bun", "deno", "cargo", "uvicorn", "gunicorn"
-    ]
+    static func fetchHardwareSnapshot() -> (disks: [ExternalDisk], nonDiskUSBDevices: [USBDeviceInfo]) {
+        var disks = fetchExternalDisks()
+        let allUSB = fetchExternalUSBDevices()
+        var matchedUSBIDs = Set<UInt64>()
 
-    private static let knownAppleProcesses: Set<String> = [
-        "controlcenter", "rapportd", "sharingd", "replicatord",
-        "mdnsresponder", "mdnsresponderhelper", "weatherwidget",
-        "wifiagent", "identityservicesd", "apsd", "airplayxpchelper",
-        "systemuiserver", "finder", "dock", "windowserver", "loginwindow",
-        "launchd", "configd", "netbiosd", "kdc", "cupsd", "bluetoothd",
-        "airportd", "symptomsd", "nsurlsessiond", "cloudd", "trustd",
-        "remoted", "usbmuxd", "avconferenced", "homed", "familycircled"
-    ]
+        for i in disks.indices {
+            let disk = disks[i]
+            var matched: USBDeviceInfo?
 
-    private static let fallbackApplePaths: [String: String] = [
-        "controlcenter": "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
-        "mdnsresponder": "/usr/sbin/mDNSResponder",
-        "rapportd": "/usr/libexec/rapportd",
-        "sharingd": "/usr/libexec/sharingd",
-        "replicatord": "/System/Library/PrivateFrameworks/ReplicatorCore.framework/Support/replicatord",
-        "apsd": "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
-        "configd": "/usr/libexec/configd",
-        "netbiosd": "/usr/sbin/netbiosd",
-        "cupsd": "/usr/sbin/cupsd",
-        "launchd": "/sbin/launchd"
-    ]
+            if let uid = disk.usbEntryID, let dev = allUSB.first(where: { $0.id == uid }) {
+                matched = dev
+            } else if let bsd = disk.bsdBaseName, let dev = allUSB.first(where: { $0.bsdBaseNames.contains(bsd) }) {
+                matched = dev
+            } else if let model = disk.deviceModel?.lowercased(), !model.isEmpty {
+                let vendor = disk.deviceVendor?.lowercased() ?? ""
+                matched = allUSB.first(where: { dev in
+                    let dName = dev.name.lowercased()
+                    let dVendor = dev.vendor?.lowercased() ?? ""
+                    let modelHit = dName.contains(model) || model.contains(dName)
+                    if modelHit { return true }
+                    if !vendor.isEmpty, !dVendor.isEmpty, (dVendor.contains(vendor) || vendor.contains(dVendor)),
+                       model.split(separator: " ").contains(where: { $0.count >= 3 && dName.contains($0) }) {
+                        return true
+                    }
+                    return false
+                })
+            }
 
-    static func collectPsPaths() -> [pid_t: String] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-axo", "pid=,comm="]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            let output = String(decoding: data, as: UTF8.self)
-            var result: [pid_t: String] = [:]
-            for line in output.split(separator: "\n") {
-                let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
-                guard let spaceIdx = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) else { continue }
-                guard let pid = pid_t(trimmed[..<spaceIdx]) else { continue }
-                let comm = String(trimmed[spaceIdx...].drop(while: { $0 == " " || $0 == "\t" }))
-                if comm.hasPrefix("/") {
-                    result[pid] = comm
+            if let dev = matched {
+                disks[i].speedBadge = dev.speedBadge
+                disks[i].powerText = dev.powerText
+                matchedUSBIDs.insert(dev.id)
+            }
+        }
+
+        let diskBSDs = Set(disks.compactMap(\.bsdBaseName))
+        let nonDiskDevices = allUSB.filter { dev in
+            if matchedUSBIDs.contains(dev.id) { return false }
+            if !dev.bsdBaseNames.isDisjoint(with: diskBSDs) { return false }
+            return true
+        }
+        return (disks, nonDiskDevices)
+    }
+
+    static func fetchExternalDisks() -> [ExternalDisk] {
+        let keys: [URLResourceKey] = [
+            .volumeNameKey,
+            .volumeIsInternalKey,
+            .volumeIsRemovableKey,
+            .volumeIsEjectableKey,
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+            .volumeLocalizedFormatDescriptionKey
+        ]
+        guard let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: keys,
+            options: [.skipHiddenVolumes]
+        ) else { return [] }
+
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+
+        let daSession = DASessionCreate(kCFAllocatorDefault)
+
+        var result: [ExternalDisk] = []
+        for url in urls {
+            let path = url.path
+            if path == "/" || path.hasPrefix("/System/") { continue }
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+
+            let daInfo = resolveDADiskDetails(for: url, session: daSession)
+            if daInfo.isNetwork || daInfo.isDiskImage { continue }
+
+            let isExternal = (vals.volumeIsInternal == false) || (daInfo.isInternal == false)
+            let isSDOrRemovable = (vals.volumeIsRemovable == true && vals.volumeIsInternal != true && daInfo.isInternal != true)
+            guard isExternal || isSDOrRemovable else { continue }
+
+            let name = vals.volumeName ?? url.lastPathComponent
+            let total = Int64(vals.volumeTotalCapacity ?? 0)
+            let availImportant = vals.volumeAvailableCapacityForImportantUsage ?? 0
+            let availStandard = Int64(vals.volumeAvailableCapacity ?? 0)
+            let free = min(total, max(0, availImportant > 0 ? availImportant : availStandard))
+
+            let capText: String
+            let usedRatio: Double?
+            if total > 0 {
+                let used = max(0, total - free)
+                let freeStr = formatter.string(fromByteCount: free)
+                let totalStr = formatter.string(fromByteCount: total)
+                capText = "\(freeStr) / \(totalStr)"
+                usedRatio = min(1.0, max(0.0, Double(used) / Double(total)))
+            } else {
+                capText = "Harici Birim"
+                usedRatio = nil
+            }
+
+            let fsBadge = resolveFilesystemBadge(for: url, localizedDesc: vals.volumeLocalizedFormatDescription, daKind: daInfo.volumeKind)
+
+            result.append(ExternalDisk(
+                url: url,
+                name: name,
+                fsType: fsBadge,
+                capacityText: capText,
+                usedRatio: usedRatio,
+                usbEntryID: daInfo.usbEntryID,
+                bsdBaseName: daInfo.bsdBaseName,
+                deviceVendor: daInfo.vendor,
+                deviceModel: daInfo.model,
+                speedBadge: nil,
+                powerText: nil
+            ))
+        }
+        return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private struct DADiskDetails {
+        var usbEntryID: UInt64?
+        var bsdBaseName: String?
+        var vendor: String?
+        var model: String?
+        var volumeKind: String?
+        var isInternal: Bool?
+        var isNetwork = false
+        var isDiskImage = false
+    }
+
+    private static func stripWholeDiskBSD(_ bsd: String) -> String {
+        guard bsd.hasPrefix("disk") else { return bsd }
+        let rest = bsd.dropFirst(4)
+        let digits = rest.prefix(while: { $0.isNumber })
+        return digits.isEmpty ? bsd : "disk\(digits)"
+    }
+
+    private static func resolveDADiskDetails(for url: URL, session: DASession?) -> DADiskDetails {
+        var info = DADiskDetails()
+        guard let session,
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) else {
+            return info
+        }
+
+        if let bsdPtr = DADiskGetBSDName(disk) {
+            info.bsdBaseName = stripWholeDiskBSD(String(cString: bsdPtr))
+        }
+
+        if let desc = DADiskCopyDescription(disk) as? [String: Any] {
+            info.vendor = (desc[kDADiskDescriptionDeviceVendorKey as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            info.model = (desc[kDADiskDescriptionDeviceModelKey as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            info.volumeKind = desc[kDADiskDescriptionVolumeKindKey as String] as? String
+            info.isInternal = desc[kDADiskDescriptionDeviceInternalKey as String] as? Bool
+            info.isNetwork = (desc[kDADiskDescriptionVolumeNetworkKey as String] as? Bool) == true
+            if let model = info.model?.lowercased(), model == "disk image" {
+                info.isDiskImage = true
+            }
+            if let proto = (desc[kDADiskDescriptionDeviceProtocolKey as String] as? String)?.lowercased(),
+               proto == "virtual interface" {
+                info.isDiskImage = true
+            }
+        }
+
+        info.usbEntryID = findAncestorUSBEntryID(startingAt: DADiskCopyIOMedia(disk))
+        if info.usbEntryID == nil,
+           let whole = DADiskCopyWholeDisk(disk) {
+            if info.bsdBaseName == nil, let bsdPtr = DADiskGetBSDName(whole) {
+                info.bsdBaseName = stripWholeDiskBSD(String(cString: bsdPtr))
+            }
+            info.usbEntryID = findAncestorUSBEntryID(startingAt: DADiskCopyIOMedia(whole))
+        }
+        return info
+    }
+
+    private static func findAncestorUSBEntryID(startingAt media: io_service_t) -> UInt64? {
+        var current = media
+        guard current != 0 else { return nil }
+        var fallbackUSBDeviceID: UInt64?
+        while true {
+            if IOObjectConformsTo(current, "IOUSBHostDevice") != 0 {
+                var entryID: UInt64 = 0
+                if IORegistryEntryGetRegistryEntryID(current, &entryID) == KERN_SUCCESS {
+                    IOObjectRelease(current)
+                    return entryID
+                }
+            } else if fallbackUSBDeviceID == nil, IOObjectConformsTo(current, "IOUSBDevice") != 0 {
+                var entryID: UInt64 = 0
+                if IORegistryEntryGetRegistryEntryID(current, &entryID) == KERN_SUCCESS {
+                    fallbackUSBDeviceID = entryID
                 }
             }
-            return result
-        } catch {
-            return [:]
+            var parent: io_registry_entry_t = 0
+            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            guard kr == KERN_SUCCESS, parent != 0 else { break }
+            current = parent
         }
+        return fallbackUSBDeviceID
     }
 
-    static func resolveExecPath(pid: pid_t, command: String, psMap: [pid_t: String]) -> String {
-        var buf = [UInt8](repeating: 0, count: Int(procPathMaxSize))
-        let ret = buf.withUnsafeMutableBytes { ptr -> Int32 in
-            guard let base = ptr.baseAddress else { return 0 }
-            return c_proc_pidpath(pid, base, procPathMaxSize)
-        }
-        if ret > 0 {
-            if let nul = buf.firstIndex(of: 0) {
-                return String(decoding: buf[..<nul], as: UTF8.self)
+    private static func collectChildDiskBSDNames(for service: io_registry_entry_t) -> Set<String> {
+        var names = Set<String>()
+        var stack: [io_registry_entry_t] = []
+
+        var childIter: io_iterator_t = 0
+        if IORegistryEntryGetChildIterator(service, kIOServicePlane, &childIter) == KERN_SUCCESS, childIter != 0 {
+            while case let c = IOIteratorNext(childIter), c != 0 {
+                stack.append(c)
             }
-            return String(decoding: buf, as: UTF8.self)
+            IOObjectRelease(childIter)
         }
-        if let psPath = psMap[pid], !psPath.isEmpty {
-            return psPath
+
+        while let node = stack.popLast() {
+            defer { IOObjectRelease(node) }
+            if IOObjectConformsTo(node, "IOUSBHostDevice") != 0 { continue }
+
+            if let bsdCF = IORegistryEntryCreateCFProperty(node, "BSD Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+               bsdCF.hasPrefix("disk") {
+                names.insert(stripWholeDiskBSD(bsdCF))
+            }
+
+            var subIter: io_iterator_t = 0
+            if IORegistryEntryGetChildIterator(node, kIOServicePlane, &subIter) == KERN_SUCCESS, subIter != 0 {
+                while case let sub = IOIteratorNext(subIter), sub != 0 {
+                    stack.append(sub)
+                }
+                IOObjectRelease(subIter)
+            }
         }
-        if let fallback = fallbackApplePaths[command.lowercased()] {
-            return fallback
-        }
-        return ""
+        return names
     }
 
-    static func classify(command: String, port: Int, execPath: String) -> (explanation: String, isAppleSystem: Bool) {
-        let lowerCmd = command.lowercased()
-        let baseName = (execPath as NSString).lastPathComponent.lowercased()
+    private static func resolveFilesystemBadge(for url: URL, localizedDesc: String?, daKind: String?) -> String? {
+        var raw = ""
+        var st = statfs()
+        if url.path.withCString({ statfs($0, &st) }) == 0 {
+            raw = withUnsafePointer(to: &st.f_fstypename) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) {
+                    String(cString: $0)
+                }
+            }
+        }
+        let token = [raw, daKind ?? "", localizedDesc ?? ""]
+            .joined(separator: " ")
+            .lowercased()
 
-        let isDevTool = devServers.contains(lowerCmd) || devServers.contains(baseName)
-            || lowerCmd.hasPrefix("python3.") || baseName.hasPrefix("python3.")
-
-        let pathIsSystem = !isDevTool && (
-            execPath.hasPrefix("/System/") ||
-            execPath.hasPrefix("/usr/") ||
-            execPath.hasPrefix("/sbin/") ||
-            execPath.hasPrefix("/libexec/")
-        )
-        let isApple = !isDevTool && (pathIsSystem || knownAppleProcesses.contains(lowerCmd))
-
-        if lowerCmd == "controlcenter" && (port == 5000 || port == 7000 || port > 0) {
-            return ("AirPlay Alıcısı (Apple Sistem)", true)
+        if token.contains("apfs") { return "APFS" }
+        if token.contains("exfat") { return "exFAT" }
+        if token.contains("ntfs") { return "NTFS" }
+        if token.contains("fat32") || token.contains("ms-dos (fat32)") { return "FAT32" }
+        if token.contains("fat16") { return "FAT16" }
+        if token.contains("msdos") || token.contains("ms-dos") || token.contains("fat") {
+            return "FAT32"
         }
-        if airDropDaemons.contains(lowerCmd) {
-            return ("AirDrop & Handoff Senkronizasyonu (Apple Sistem)", true)
-        }
-        if lowerCmd == "mdnsresponder" || port == 5353 {
-            return ("Ağ Cihazı Keşfi (TV / Yazıcı / Chromecast)", lowerCmd == "mdnsresponder" ? true : isApple)
-        }
-        if lowerCmd == "weatherwidget" || lowerCmd.contains("weatherwidget") {
-            return ("macOS Hava Durumu Araç Takımı", true)
-        }
-        if isDevTool {
-            return ("Yerel Geliştirme Sunucusu", false)
-        }
-        if isApple {
-            return ("macOS Sistem Servisi", true)
-        }
-        return ("Kullanıcı Uygulaması", false)
-    }
-
-    static func appBundlePath(from execPath: String) -> String? {
-        guard !execPath.isEmpty else { return nil }
-        if let range = execPath.range(of: ".app/") {
-            return String(execPath[..<range.upperBound].dropLast())
-        }
-        if execPath.hasSuffix(".app") {
-            return execPath
-        }
+        if token.contains("hfs") || token.contains("mac os extended") { return "HFS+" }
+        if token.contains("udf") { return "UDF" }
+        if token.contains("cd9660") || token.contains("iso") { return "ISO" }
+        if !raw.isEmpty { return raw.uppercased() }
         return nil
     }
 
-    static func localWiFiIPv4() -> String? {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
-        defer { freeifaddrs(ifaddr) }
+    static func fetchExternalUSBDevices() -> [USBDeviceInfo] {
+        var iterator: io_iterator_t = 0
+        guard let matching = IOServiceMatching("IOUSBHostDevice"),
+              IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return []
+        }
+        defer { IOObjectRelease(iterator) }
 
-        var candidates: [String: String] = [:]
-        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
-        while let cur = ptr {
-            let flags = Int32(cur.pointee.ifa_flags)
-            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
-            if isUp, let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
-                let name = String(cString: cur.pointee.ifa_name)
-                var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                var hostBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                if inet_ntop(AF_INET, &sin.sin_addr, &hostBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                    let ip = String(cString: hostBuf)
-                    if !ip.hasPrefix("169.254.") {
-                        candidates[name] = ip
-                    }
-                }
+        var devices: [USBDeviceInfo] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let props = propsRef?.takeRetainedValue() as? [String: Any] else {
+                continue
             }
-            ptr = cur.pointee.ifa_next
+
+            if (props["Built-In"] as? Bool) == true { continue }
+            if (props["AppleInternal"] as? Bool) == true { continue }
+            if (props["UsbBuiltIn"] as? Bool) == true { continue }
+
+            var nameBuf = [CChar](repeating: 0, count: 128)
+            let regName: String = nameBuf.withUnsafeMutableBufferPointer { ptr in
+                guard let base = ptr.baseAddress,
+                      IORegistryEntryGetName(service, base) == KERN_SUCCESS else { return "" }
+                return String(cString: base)
+            }
+
+            let rawName = (props["kUSBProductString"] as? String)
+                ?? (props["USB Product Name"] as? String)
+                ?? regName
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { continue }
+
+            let lowerName = name.lowercased()
+            if internalTokens.contains(where: { lowerName.contains($0) }) { continue }
+
+            if let devClass = props["bDeviceClass"] as? Int, devClass == 9,
+               let locID = props["locationID"] as? Int, (locID & 0x00ff_ffff) == 0 {
+                continue
+            }
+
+            let rawVendor = ((props["kUSBVendorString"] as? String) ?? (props["USB Vendor Name"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let vendor: String?
+            if let v = rawVendor, !v.isEmpty, !lowerName.hasPrefix(v.lowercased()) {
+                vendor = v
+            } else {
+                vendor = nil
+            }
+
+            var entryID: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(service, &entryID)
+
+            let speedBadge = resolveSpeedBadge(props: props)
+            let powerText = resolvePowerText(props: props)
+            let isHub = (props["bDeviceClass"] as? Int) == 9
+            let bsdNames = isHub ? Set<String>() : collectChildDiskBSDNames(for: service)
+
+            devices.append(USBDeviceInfo(
+                id: entryID,
+                name: name,
+                vendor: vendor,
+                speedBadge: speedBadge,
+                powerText: powerText,
+                bsdBaseNames: bsdNames
+            ))
         }
 
-        if let en0 = candidates["en0"] { return en0 }
-        if let en1 = candidates["en1"] { return en1 }
-        for key in candidates.keys.sorted() where key.hasPrefix("en") {
-            return candidates[key]
+        return devices.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private static func resolveSpeedBadge(props: [String: Any]) -> String {
+        let bcdUSB = (props["bcdUSB"] as? Int) ?? 0
+        let devSpeed: Int?
+        if let s = props["Device Speed"] as? Int {
+            devSpeed = s
+        } else if let usbSpeed = props["USBSpeed"] as? Int, usbSpeed > 0 {
+            devSpeed = usbSpeed - 1
+        } else {
+            devSpeed = nil
         }
-        return candidates.values.first
+
+        if bcdUSB >= 0x0400, (devSpeed ?? 4) >= 3 {
+            return "USB4 • 40 Gbps"
+        }
+
+        if let s = devSpeed {
+            switch s {
+            case 0: return "USB 1.1 • 1.5 Mbps"
+            case 1: return "USB 1.1 • 12 Mbps"
+            case 2: return "USB 2.0 • 480 Mbps"
+            case 3: return "USB 3.0 • 5 Gbps"
+            case 4: return "USB 3.2 • 10 Gbps"
+            case 5: return "USB 3.2 • 20 Gbps"
+            default: return "USB4 • 40 Gbps"
+            }
+        }
+
+        if bcdUSB >= 0x0400 { return "USB4 • 40 Gbps" }
+        if bcdUSB >= 0x0320 { return "USB 3.2 • 10 Gbps" }
+        if bcdUSB >= 0x0300 { return "USB 3.0 • 5 Gbps" }
+        if bcdUSB >= 0x0200 { return "USB 2.0 • 480 Mbps" }
+        return "USB 1.1 • 12 Mbps"
+    }
+
+    private static func resolvePowerText(props: [String: Any]) -> String? {
+        var currentMA = 0
+        if let sink = props["UsbPowerSinkAllocation"] as? Int, sink > 0 {
+            currentMA = sink
+        } else if let maxP = props["kUSBMaxPower"] as? Int, maxP > 0 {
+            currentMA = maxP
+        } else if let req = props["Requested Power"] as? Int, req > 0 {
+            currentMA = req
+        } else if let portAlloc = props["PortCurrentAllocation"] as? Int, portAlloc > 0 {
+            currentMA = portAlloc >= 10_000 ? (portAlloc / 1000) : portAlloc
+        } else if let bMax = props["bMaxPower"] as? Int, bMax > 0 {
+            let speed = (props["Device Speed"] as? Int) ?? 2
+            currentMA = bMax * (speed >= 3 ? 8 : 2)
+        }
+
+        guard currentMA > 0 else { return nil }
+        if currentMA >= 900 {
+            let watts = Double(currentMA) * 5.0 / 1000.0
+            let formatted = String(format: "%.1f W", watts).replacingOccurrences(of: ".0 W", with: " W")
+            return formatted
+        }
+        return "\(currentMA) mA"
     }
 }
 
-// MARK: - Custom Table Cell Views
+// MARK: - Event-Driven Hardware Monitor (IOKit + DiskArbitration, 0% Idle CPU)
 
-final class AppCellView: NSView {
-    let iconView = NSImageView()
-    let titleField = NSTextField(labelWithString: "")
-    let subtitleField = NSTextField(labelWithString: "")
+final class HardwareMonitor {
+    var onChange: (() -> Void)?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.translatesAutoresizingMaskIntoConstraints = false
+    private var notifyPort: IONotificationPortRef?
+    private var addedIter: io_iterator_t = 0
+    private var removedIter: io_iterator_t = 0
+    private var daSession: DASession?
+    private var coalescePending = false
 
-        titleField.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleField.textColor = .labelColor
-        titleField.lineBreakMode = .byTruncatingTail
+    func start() {
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
 
-        subtitleField.font = .systemFont(ofSize: 11, weight: .regular)
-        subtitleField.textColor = .secondaryLabelColor
-        subtitleField.lineBreakMode = .byTruncatingTail
+        if let port = IONotificationPortCreate(kIOMainPortDefault) {
+            notifyPort = port
+            if let source = IONotificationPortGetRunLoopSource(port)?.takeUnretainedValue() {
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            }
 
-        let textStack = NSStackView(views: [titleField, subtitleField])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 1
-        textStack.translatesAutoresizingMaskIntoConstraints = false
+            IOServiceAddMatchingNotification(
+                port,
+                kIOFirstMatchNotification,
+                IOServiceMatching("IOUSBHostDevice"),
+                { refcon, iterator in
+                    HardwareMonitor.drain(iterator)
+                    guard let refcon else { return }
+                    Unmanaged<HardwareMonitor>.fromOpaque(refcon).takeUnretainedValue().scheduleChange()
+                },
+                selfPtr,
+                &addedIter
+            )
+            HardwareMonitor.drain(addedIter)
 
-        addSubview(iconView)
-        addSubview(textStack)
+            IOServiceAddMatchingNotification(
+                port,
+                kIOTerminatedNotification,
+                IOServiceMatching("IOUSBHostDevice"),
+                { refcon, iterator in
+                    HardwareMonitor.drain(iterator)
+                    guard let refcon else { return }
+                    Unmanaged<HardwareMonitor>.fromOpaque(refcon).takeUnretainedValue().scheduleChange()
+                },
+                selfPtr,
+                &removedIter
+            )
+            HardwareMonitor.drain(removedIter)
+        }
 
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 26),
-            iconView.heightAnchor.constraint(equalToConstant: 26),
+        if let session = DASessionCreate(kCFAllocatorDefault) {
+            daSession = session
+            DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
 
-            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            textStack.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+            DARegisterDiskAppearedCallback(session, nil, { _, context in
+                guard let context else { return }
+                Unmanaged<HardwareMonitor>.fromOpaque(context).takeUnretainedValue().scheduleChange()
+            }, selfPtr)
+
+            DARegisterDiskDisappearedCallback(session, nil, { _, context in
+                guard let context else { return }
+                Unmanaged<HardwareMonitor>.fromOpaque(context).takeUnretainedValue().scheduleChange()
+            }, selfPtr)
+
+            DARegisterDiskDescriptionChangedCallback(session, nil, nil, { _, _, context in
+                guard let context else { return }
+                Unmanaged<HardwareMonitor>.fromOpaque(context).takeUnretainedValue().scheduleChange()
+            }, selfPtr)
+        }
     }
 
-    required init?(coder: NSCoder) { nil }
+    deinit {
+        if addedIter != 0 { IOObjectRelease(addedIter) }
+        if removedIter != 0 { IOObjectRelease(removedIter) }
+        if let port = notifyPort { IONotificationPortDestroy(port) }
+        if let session = daSession {
+            DASessionUnscheduleFromRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        }
+    }
+
+    fileprivate static func drain(_ iterator: io_iterator_t) {
+        guard iterator != 0 else { return }
+        while case let obj = IOIteratorNext(iterator), obj != 0 {
+            IOObjectRelease(obj)
+        }
+    }
+
+    fileprivate func scheduleChange() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.scheduleChange() }
+            return
+        }
+        guard !coalescePending else { return }
+        coalescePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.coalescePending = false
+            self.onChange?()
+        }
+    }
 }
 
-final class BadgeCellView: NSView {
-    let protoField = NSTextField(labelWithString: "")
-    let systemBadge = NSTextField(labelWithString: "")
-    let scopeBadge = NSTextField(labelWithString: "")
+// MARK: - UI Helpers
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        Self.stylePill(protoField, font: .monospacedSystemFont(ofSize: 10.5, weight: .semibold))
-        Self.stylePill(systemBadge, font: .systemFont(ofSize: 11, weight: .semibold))
-        Self.stylePill(scopeBadge, font: .systemFont(ofSize: 11, weight: .semibold))
-
-        let stack = NSStackView(views: [protoField, systemBadge, scopeBadge])
-        stack.orientation = .horizontal
-        stack.spacing = 5
-        stack.alignment = .centerY
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            protoField.widthAnchor.constraint(greaterThanOrEqualToConstant: 34),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+final class GraphiteRootView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = Theme.bgGraphite.cgColor
     }
-
-    private static func stylePill(_ tf: NSTextField, font: NSFont) {
-        tf.font = font
-        tf.wantsLayer = true
-        tf.layer?.cornerRadius = 5
-        tf.alignment = .center
-        tf.lineBreakMode = .byClipping
-    }
-
-    required init?(coder: NSCoder) { nil }
 }
 
-final class ActionCellView: NSView {
-    let openButton = NSButton(title: "Tarayıcıda Aç", target: nil, action: nil)
-    let killButton = NSButton(title: "Kapat", target: nil, action: nil)
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        openButton.bezelStyle = .rounded
-        openButton.controlSize = .small
-        openButton.font = .systemFont(ofSize: 11, weight: .medium)
-
-        killButton.bezelStyle = .rounded
-        killButton.controlSize = .small
-        killButton.font = .systemFont(ofSize: 11, weight: .semibold)
-        killButton.bezelColor = .systemRed
-
-        let stack = NSStackView(views: [openButton, killButton])
-        stack.orientation = .horizontal
-        stack.spacing = 6
-        stack.alignment = .centerY
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) { nil }
-}
-
-// MARK: - Detail Summary Card
-
-final class DetailCardView: NSView {
-    let iconView = NSImageView()
-    let titleLabel = NSTextField(labelWithString: "")
-    let whatLabel = NSTextField(labelWithString: "")
-    let pathLabel = NSTextField(labelWithString: "")
-    let riskLabel = NSTextField(labelWithString: "")
-    let revealButton = NSButton(title: "Finder'da Göster", target: nil, action: nil)
-
+class CardView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.borderWidth = 1
-
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-
-        Self.configureSingleLine(titleLabel, font: .systemFont(ofSize: 13, weight: .bold), color: .labelColor, breakMode: .byTruncatingTail)
-        Self.configureSingleLine(whatLabel, font: .systemFont(ofSize: 12, weight: .medium), color: .labelColor, breakMode: .byTruncatingTail)
-        Self.configureSingleLine(pathLabel, font: .monospacedSystemFont(ofSize: 11, weight: .regular), color: .secondaryLabelColor, breakMode: .byTruncatingMiddle)
-        Self.configureSingleLine(riskLabel, font: .systemFont(ofSize: 12, weight: .medium), color: .labelColor, breakMode: .byTruncatingTail)
-
-        revealButton.bezelStyle = .rounded
-        revealButton.controlSize = .regular
-        revealButton.font = .systemFont(ofSize: 12, weight: .medium)
-        revealButton.translatesAutoresizingMaskIntoConstraints = false
-        revealButton.setContentHuggingPriority(.required, for: .horizontal)
-        revealButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let infoStack = NSStackView(views: [titleLabel, whatLabel, pathLabel, riskLabel])
-        infoStack.orientation = .vertical
-        infoStack.alignment = .leading
-        infoStack.spacing = 3
-        infoStack.translatesAutoresizingMaskIntoConstraints = false
-        infoStack.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        infoStack.setClippingResistancePriority(.init(1), for: .horizontal)
-
-        addSubview(iconView)
-        addSubview(infoStack)
-        addSubview(revealButton)
-        setContentCompressionResistancePriority(.init(1), for: .horizontal)
-
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 36),
-            iconView.heightAnchor.constraint(equalToConstant: 36),
-
-            revealButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            revealButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            infoStack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            infoStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            infoStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-            infoStack.trailingAnchor.constraint(equalTo: revealButton.leadingAnchor, constant: -12),
-
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: infoStack.trailingAnchor),
-            whatLabel.trailingAnchor.constraint(lessThanOrEqualTo: infoStack.trailingAnchor),
-            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: infoStack.trailingAnchor),
-            riskLabel.trailingAnchor.constraint(lessThanOrEqualTo: infoStack.trailingAnchor)
-        ])
-        updateLayerColors()
+        layer?.backgroundColor = Theme.cardBg.cgColor
+        layer?.borderColor = Theme.cardBorder.cgColor
     }
-
-    private static func configureSingleLine(_ label: NSTextField, font: NSFont, color: NSColor, breakMode: NSLineBreakMode) {
-        label.font = font
-        label.textColor = color
-        label.usesSingleLineMode = true
-        label.maximumNumberOfLines = 1
-        label.lineBreakMode = breakMode
-        label.cell?.truncatesLastVisibleLine = true
-        label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateLayerColors()
-    }
-
-    private func updateLayerColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
-        }
-    }
-
-    required init?(coder: NSCoder) { nil }
+    required init?(coder: NSCoder) { fatalError() }
 }
 
-// MARK: - Main Window Controller
-
-final class MainWindowController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    let window: NSWindow
-    let tabControl = NSSegmentedControl()
-    let searchField = NSSearchField()
-    let hideAppleCheckbox = NSButton(checkboxWithTitle: "Apple Sistemini Gizle", target: nil, action: nil)
-    let refreshButton = NSButton(title: "Yenile", target: nil, action: nil)
-    let dnsButton = NSButton(title: "DNS Temizle", target: nil, action: nil)
-    let tableView = NSTableView()
-    let detailCard = DetailCardView()
-    let countLabel = NSTextField(labelWithString: "0 kayıt")
-    let ipButton = NSButton(title: "Yerel IP: —", target: nil, action: nil)
-    let statusLabel = NSTextField(labelWithString: "Hazır")
-
-    private var currentTab: ScanTab = .listening
-    private var allEntries: [PortEntry] = []
-    private var filteredEntries: [PortEntry] = []
-    private var iconCache: [String: NSImage] = [:]
-    private lazy var fallbackIcon: NSImage = {
-        let terminalPath = "/System/Applications/Utilities/Terminal.app"
-        if FileManager.default.fileExists(atPath: terminalPath) {
-            return NSWorkspace.shared.icon(forFile: terminalPath)
+final class DiskCardView: CardView {
+    var volumeURL: URL?
+    var excludedView: NSView?
+    var onOpenVolume: ((URL) -> Void)?
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet {
+            guard oldValue != isHovered else { return }
+            layer?.backgroundColor = (isHovered ? Theme.cardHoverBg : Theme.cardBg).cgColor
         }
-        return NSImage(named: NSImage.applicationIconName) ?? NSImage()
-    }()
+    }
 
-    private var currentLocalIP: String?
-    private var selectedEntryKey: String?
-    private var isScanning = false
-
-    override init() {
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 600),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let ta = trackingArea { removeTrackingArea(ta) }
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
         )
-        super.init()
-        setupWindow()
-        setupUI()
+        addTrackingArea(ta)
+        trackingArea = ta
     }
 
-    private func setupWindow() {
-        window.title = "Portgeç v0.2"
-        window.minSize = NSSize(width: 780, height: 500)
-        window.center()
-        window.delegate = self
-        window.isReleasedWhenClosed = false
+    private func isPointOverExcluded(_ windowPoint: NSPoint) -> Bool {
+        guard let excluded = excludedView else { return false }
+        let pt = excluded.convert(windowPoint, from: nil)
+        return excluded.bounds.insetBy(dx: -2, dy: -2).contains(pt)
     }
 
-    private func setupUI() {
-        guard let contentView = window.contentView else { return }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = !isPointOverExcluded(event.locationInWindow)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        isHovered = !isPointOverExcluded(event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard event.clickCount >= 1 else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(local), !isPointOverExcluded(event.locationInWindow) else {
+            super.mouseUp(with: event)
+            return
+        }
+        if let url = volumeURL {
+            onOpenVolume?(url)
+        }
+    }
+}
+
+final class UsageProgressBar: NSView {
+    private let fillLayer = CALayer()
+    private let ratio: CGFloat
+    private let fillColor: NSColor
+
+    init(ratio: Double) {
+        let clamped = min(1.0, max(0.0, ratio))
+        self.ratio = CGFloat(clamped)
+        self.fillColor = clamped > 0.85 ? Theme.warnFill : Theme.iceBlue
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 1.75
+        layer?.masksToBounds = true
+        layer?.backgroundColor = Theme.trackBg.cgColor
+
+        fillLayer.cornerRadius = 1.75
+        fillLayer.backgroundColor = fillColor.cgColor
+        layer?.addSublayer(fillLayer)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 3.5).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let w = bounds.width * ratio
+        fillLayer.frame = CGRect(x: 0, y: 0, width: ratio > 0 ? max(3.5, w) : 0, height: bounds.height)
+        CATransaction.commit()
+    }
+}
+
+final class ActionButton: NSButton {
+    var payloadURL: URL?
+
+    init(title: String, target: AnyObject?, action: Selector) {
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.backgroundColor = Theme.iceBlueFill.cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = Theme.iceBlueBorder.cgColor
+        contentTintColor = Theme.iceBlue
+        font = .systemFont(ofSize: 11, weight: .semibold)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let attr = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: Theme.iceBlue
+        ])
+        attributedTitle = attr
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: base.width + 16, height: 22)
+    }
+}
+
+private func makeBadge(text: String, fg: NSColor, bg: NSColor, border: NSColor? = nil) -> NSView {
+    let box = NSView()
+    box.wantsLayer = true
+    box.layer?.cornerRadius = 5
+    box.layer?.backgroundColor = bg.cgColor
+    if let border {
+        box.layer?.borderWidth = 1
+        box.layer?.borderColor = border.cgColor
+    }
+    box.translatesAutoresizingMaskIntoConstraints = false
+
+    let label = NSTextField(labelWithString: text)
+    label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+    label.textColor = fg
+    label.translatesAutoresizingMaskIntoConstraints = false
+    box.addSubview(label)
+
+    NSLayoutConstraint.activate([
+        label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 6),
+        label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -6),
+        label.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
+        label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2)
+    ])
+    return box
+}
+
+// MARK: - Popover View Controller
+
+final class PopoverViewController: NSViewController {
+    var onRefreshRequested: (() -> Void)?
+    var onEjectDisk: ((URL) -> Void)?
+    var onEjectAllDisks: (() -> Void)?
+    var onOpenDisk: ((URL) -> Void)?
+    var onShowMenuRequested: ((NSView) -> Void)?
+
+    private let contentStack = NSStackView()
+    private let countBadgeLabel = NSTextField(labelWithString: "0")
+    private var scrollConstraint: NSLayoutConstraint?
+
+    override func loadView() {
+        let root = GraphiteRootView(frame: NSRect(x: 0, y: 0, width: 332, height: 200))
+        root.wantsLayer = true
+        root.appearance = NSAppearance(named: .darkAqua)
+        self.view = root
 
         // Top Bar
-        tabControl.segmentCount = 2
-        tabControl.setLabel("Dinleyen Portlar", forSegment: 0)
-        tabControl.setLabel("Aktif Bağlantılar", forSegment: 1)
-        tabControl.selectedSegment = 0
-        tabControl.trackingMode = .selectOne
-        tabControl.target = self
-        tabControl.action = #selector(tabChanged)
-        tabControl.setContentHuggingPriority(.required, for: .horizontal)
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
 
-        searchField.placeholderString = "Port, uygulama, açıklama, PID veya IP ara…"
-        searchField.delegate = self
-        searchField.sendsSearchStringImmediately = true
-
-        hideAppleCheckbox.target = self
-        hideAppleCheckbox.action = #selector(filterCheckboxChanged)
-        hideAppleCheckbox.font = .systemFont(ofSize: 12, weight: .medium)
-        hideAppleCheckbox.setContentHuggingPriority(.required, for: .horizontal)
-
-        refreshButton.bezelStyle = .rounded
-        refreshButton.target = self
-        refreshButton.action = #selector(refreshPorts)
-        refreshButton.keyEquivalent = "r"
-        refreshButton.keyEquivalentModifierMask = [.command]
-        refreshButton.setContentHuggingPriority(.required, for: .horizontal)
-
-        dnsButton.bezelStyle = .rounded
-        dnsButton.target = self
-        dnsButton.action = #selector(flushDNS)
-        dnsButton.setContentHuggingPriority(.required, for: .horizontal)
-
-        let topBar = NSStackView(views: [tabControl, searchField, hideAppleCheckbox, refreshButton, dnsButton])
-        topBar.orientation = .horizontal
-        topBar.spacing = 8
-        topBar.alignment = .centerY
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-
-        // Table View
-        let columns: [(id: String, title: String, width: CGFloat, minWidth: CGFloat)] = [
-            ("command", "Uygulama / Süreç", 275, 190),
-            ("pid", "PID", 66, 56),
-            ("endpoint", "Port", 150, 95),
-            ("access", "Güvenlik & Protokol", 245, 200),
-            ("actions", "İşlem", 185, 175)
-        ]
-
-        for colInfo in columns {
-            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(colInfo.id))
-            col.title = colInfo.title
-            col.width = colInfo.width
-            col.minWidth = colInfo.minWidth
-            if colInfo.id == "actions" {
-                col.resizingMask = []
-            } else {
-                col.resizingMask = [.autoresizingMask, .userResizingMask]
-            }
-            tableView.addTableColumn(col)
+        let iconView = NSImageView()
+        if let img = NSImage(systemSymbolName: "cable.connector", accessibilityDescription: "Portgeç") {
+            iconView.image = img.withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
         }
+        iconView.contentTintColor = Theme.iceBlue
 
-        tableView.rowHeight = 40
-        tableView.usesAlternatingRowBackgroundColors = true
-        tableView.style = .inset
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.doubleAction = #selector(rowDoubleClicked)
-        tableView.target = self
+        let titleLabel = NSTextField(labelWithString: "Portgeç")
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .bold)
+        titleLabel.textColor = Theme.textPrimary
 
+        let countWrap = NSView()
+        countWrap.wantsLayer = true
+        countWrap.layer?.cornerRadius = 7
+        countWrap.layer?.backgroundColor = Theme.iceBlueFill.cgColor
+        countWrap.translatesAutoresizingMaskIntoConstraints = false
+        countBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        countBadgeLabel.textColor = Theme.iceBlue
+        countBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        countWrap.addSubview(countBadgeLabel)
+        NSLayoutConstraint.activate([
+            countBadgeLabel.leadingAnchor.constraint(equalTo: countWrap.leadingAnchor, constant: 6),
+            countBadgeLabel.trailingAnchor.constraint(equalTo: countWrap.trailingAnchor, constant: -6),
+            countBadgeLabel.topAnchor.constraint(equalTo: countWrap.topAnchor, constant: 1.5),
+            countBadgeLabel.bottomAnchor.constraint(equalTo: countWrap.bottomAnchor, constant: -1.5)
+        ])
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let refreshBtn = makeIconButton(symbol: "arrow.clockwise", tooltip: "Yenile", action: #selector(tapRefresh))
+        let gearBtn = makeIconButton(symbol: "gearshape", tooltip: "Ayarlar", action: #selector(tapSettings(_:)))
+
+        headerRow.addArrangedSubview(iconView)
+        headerRow.addArrangedSubview(titleLabel)
+        headerRow.addArrangedSubview(countWrap)
+        headerRow.addArrangedSubview(spacer)
+        headerRow.addArrangedSubview(refreshBtn)
+        headerRow.addArrangedSubview(gearBtn)
+
+        let sep = NSView()
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = Theme.divider.cgColor
+        sep.translatesAutoresizingMaskIntoConstraints = false
+
+        // Scrollable Stack
         let scrollView = NSScrollView()
-        scrollView.documentView = tableView
-        scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = false
-        scrollView.borderType = .bezelBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        // Detail Card (shown on selection)
-        detailCard.isHidden = true
-        detailCard.revealButton.target = self
-        detailCard.revealButton.action = #selector(revealSelectedInFinder)
-        detailCard.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = 8
+        contentStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let centerStack = NSStackView(views: [scrollView, detailCard])
-        centerStack.orientation = .vertical
-        centerStack.spacing = 8
-        centerStack.alignment = .width
-        centerStack.translatesAutoresizingMaskIntoConstraints = false
+        let flippedDoc = FlippedView()
+        flippedDoc.translatesAutoresizingMaskIntoConstraints = false
+        flippedDoc.addSubview(contentStack)
+        scrollView.documentView = flippedDoc
 
-        // Bottom Bar
-        countLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        countLabel.textColor = .labelColor
+        root.addSubview(headerRow)
+        root.addSubview(sep)
+        root.addSubview(scrollView)
 
-        ipButton.bezelStyle = .inline
-        ipButton.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-        ipButton.target = self
-        ipButton.action = #selector(copyLocalIP)
-        ipButton.toolTip = "Yerel IP adresini panoya kopyalamak için tıklayın"
-
-        statusLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.alignment = .right
-        statusLabel.lineBreakMode = .byTruncatingTail
-
-        let bottomBar = NSStackView(views: [countLabel, NSView(), ipButton, statusLabel])
-        bottomBar.orientation = .horizontal
-        bottomBar.spacing = 12
-        bottomBar.alignment = .centerY
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-
-        contentView.addSubview(topBar)
-        contentView.addSubview(centerStack)
-        contentView.addSubview(bottomBar)
+        let heightConstraint = scrollView.heightAnchor.constraint(equalToConstant: 120)
+        scrollConstraint = heightConstraint
 
         NSLayoutConstraint.activate([
-            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            root.widthAnchor.constraint(equalToConstant: 332),
 
-            topBar.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
-            topBar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
-            topBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+            headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            headerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
 
-            centerStack.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
-            centerStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
-            centerStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
-            centerStack.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -8),
+            sep.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 9),
+            sep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            sep.heightAnchor.constraint(equalToConstant: 1),
 
-            bottomBar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
-            bottomBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            bottomBar.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10),
-            bottomBar.heightAnchor.constraint(equalToConstant: 22)
+            scrollView.topAnchor.constraint(equalTo: sep.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            heightConstraint,
+
+            flippedDoc.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            flippedDoc.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            flippedDoc.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+
+            contentStack.topAnchor.constraint(equalTo: flippedDoc.topAnchor),
+            contentStack.leadingAnchor.constraint(equalTo: flippedDoc.leadingAnchor),
+            contentStack.trailingAnchor.constraint(equalTo: flippedDoc.trailingAnchor),
+            contentStack.bottomAnchor.constraint(equalTo: flippedDoc.bottomAnchor)
         ])
     }
 
-    // MARK: - Tab & Filter Controls
-
-    @objc private func tabChanged() {
-        let nextTab = ScanTab(rawValue: tabControl.selectedSegment) ?? .listening
-        guard nextTab != currentTab else { return }
-        currentTab = nextTab
-        selectedEntryKey = nil
-
-        if let endpointCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("endpoint")) {
-            if currentTab == .listening {
-                endpointCol.title = "Port"
-                endpointCol.width = 120
-            } else {
-                endpointCol.title = "Yerel Port → Uzak Adres"
-                endpointCol.width = 235
-            }
-        }
-        refreshPorts()
+    private func addFullWidthView(_ child: NSView) {
+        child.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(child)
+        NSLayoutConstraint.activate([
+            child.leadingAnchor.constraint(equalTo: contentStack.leadingAnchor, constant: 12),
+            child.trailingAnchor.constraint(equalTo: contentStack.trailingAnchor, constant: -12)
+        ])
     }
 
-    @objc private func filterCheckboxChanged() {
-        applyFilter()
-    }
+    func render(disks: [ExternalDisk], devices: [USBDeviceInfo]) {
+        guard isViewLoaded else { return }
 
-    @objc func focusSearch() {
-        window.makeFirstResponder(searchField)
-    }
-
-    // MARK: - On-Demand Scanning (0.0% Idle CPU)
-
-    @objc func refreshPorts() {
-        guard !isScanning else { return }
-        isScanning = true
-        refreshButton.isEnabled = false
-        tabControl.isEnabled = false
-        let tab = currentTab
-        setStatus(tab == .listening ? "Portlar taranıyor…" : "Bağlantılar taranıyor…")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let psMap = ProcessInspector.collectPsPaths()
-            let wifiIP = ProcessInspector.localWiFiIPv4()
-            let entries: [PortEntry]
-
-            switch tab {
-            case .listening:
-                let tcpOut = Self.runLsof(args: ["-nP", "+c", "0", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"])
-                let udpOut = Self.runLsof(args: ["-nP", "+c", "0", "-iUDP", "-F", "pcPn"])
-                entries = Self.parseListeningLsof(tcpOutput: tcpOut, udpOutput: udpOut, psMap: psMap)
-            case .established:
-                let estOut = Self.runLsof(args: ["-nP", "+c", "0", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pcPn"])
-                entries = Self.parseEstablishedLsof(output: estOut, psMap: psMap)
-            }
-
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.currentLocalIP = wifiIP
-                if let ip = wifiIP {
-                    self.ipButton.title = "Yerel IP: \(ip)"
-                    self.ipButton.isEnabled = true
-                } else {
-                    self.ipButton.title = "Yerel IP: Bağlı değil"
-                    self.ipButton.isEnabled = false
-                }
-                self.allEntries = entries
-                self.applyFilter()
-                self.isScanning = false
-                self.refreshButton.isEnabled = true
-                self.tabControl.isEnabled = true
-                self.setStatus("Son güncelleme: \(Self.timeStamp())")
-            }
-        }
-    }
-
-    private static func runLsof(args: [String]) -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        proc.arguments = args
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            return String(decoding: data, as: UTF8.self)
-        } catch {
-            return ""
-        }
-    }
-
-    private static func isLocalAddress(_ addr: String) -> Bool {
-        addr == "127.0.0.1" || addr == "[::1]" || addr == "localhost"
-            || addr.hasPrefix("127.") || addr.hasPrefix("[fe80:")
-    }
-
-    private static func parseListeningLsof(tcpOutput: String, udpOutput: String, psMap: [pid_t: String]) -> [PortEntry] {
-        var map: [String: PortEntry] = [:]
-        var pathCache: [pid_t: String] = [:]
-
-        func processChunk(_ raw: String, defaultProto: String) {
-            var currentPID: pid_t = 0
-            var currentCmd = ""
-            var currentProto = defaultProto
-
-            for lineSub in raw.split(separator: "\n") {
-                guard let tag = lineSub.first else { continue }
-                let val = String(lineSub.dropFirst())
-                switch tag {
-                case "p":
-                    currentPID = pid_t(val) ?? 0
-                case "c":
-                    currentCmd = Self.unescapeLsofCommand(val)
-                case "P":
-                    currentProto = val
-                case "n":
-                    if currentPID <= 0 { continue }
-                    if val.contains("->") || val.hasSuffix(":*") { continue }
-                    guard let colon = val.lastIndex(of: ":") else { continue }
-                    let addr = String(val[..<colon])
-                    let portStr = String(val[val.index(after: colon)...])
-                    guard let port = Int(portStr), port > 0 else { continue }
-
-                    let isPublic = !Self.isLocalAddress(addr)
-                    let key = "L-\(currentPID)-\(port)"
-
-                    if var existing = map[key] {
-                        if isPublic { existing.isPublic = true }
-                        if !existing.proto.contains(currentProto) {
-                            existing.proto = "\(existing.proto)/\(currentProto)"
-                        }
-                        existing.addresses.insert(addr)
-                        map[key] = existing
-                    } else {
-                        let cmd = currentCmd.isEmpty ? "Bilinmeyen" : currentCmd
-                        let execPath = pathCache[currentPID] ?? {
-                            let p = ProcessInspector.resolveExecPath(pid: currentPID, command: cmd, psMap: psMap)
-                            pathCache[currentPID] = p
-                            return p
-                        }()
-                        let info = ProcessInspector.classify(command: cmd, port: port, execPath: execPath)
-                        map[key] = PortEntry(
-                            key: key,
-                            port: port,
-                            remoteEndpoint: "",
-                            command: cmd,
-                            pid: currentPID,
-                            proto: currentProto,
-                            isPublic: isPublic,
-                            addresses: [addr],
-                            execPath: execPath,
-                            explanation: info.explanation,
-                            isAppleSystem: info.isAppleSystem
-                        )
-                    }
-                default:
-                    break
-                }
-            }
+        let uniqueCount = disks.count + devices.count
+        countBadgeLabel.stringValue = "\(uniqueCount)"
+        contentStack.arrangedSubviews.forEach {
+            contentStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
         }
 
-        processChunk(tcpOutput, defaultProto: "TCP")
-        processChunk(udpOutput, defaultProto: "UDP")
-
-        return map.values.sorted {
-            if $0.port != $1.port { return $0.port < $1.port }
-            return $0.pid < $1.pid
-        }
-    }
-
-    private static func parseEstablishedLsof(output: String, psMap: [pid_t: String]) -> [PortEntry] {
-        var map: [String: PortEntry] = [:]
-        var pathCache: [pid_t: String] = [:]
-
-        var currentPID: pid_t = 0
-        var currentCmd = ""
-        var currentProto = "TCP"
-
-        for lineSub in output.split(separator: "\n") {
-            guard let tag = lineSub.first else { continue }
-            let val = String(lineSub.dropFirst())
-            switch tag {
-            case "p":
-                currentPID = pid_t(val) ?? 0
-            case "c":
-                currentCmd = Self.unescapeLsofCommand(val)
-            case "P":
-                currentProto = val
-            case "n":
-                if currentPID <= 0 { continue }
-                guard let arrowRange = val.range(of: "->") else { continue }
-                let localPart = String(val[..<arrowRange.lowerBound])
-                let remotePart = String(val[arrowRange.upperBound...])
-
-                guard let localColon = localPart.lastIndex(of: ":") else { continue }
-                let localAddr = String(localPart[..<localColon])
-                let localPortStr = String(localPart[localPart.index(after: localColon)...])
-                guard let localPort = Int(localPortStr), localPort > 0 else { continue }
-
-                let remoteAddr: String
-                if let rColon = remotePart.lastIndex(of: ":") {
-                    remoteAddr = String(remotePart[..<rColon])
-                } else {
-                    remoteAddr = remotePart
-                }
-
-                let isPublic = !(Self.isLocalAddress(localAddr) && Self.isLocalAddress(remoteAddr))
-                let key = "E-\(currentPID)-\(localPort)-\(remotePart)"
-                if map[key] != nil { continue }
-
-                let cmd = currentCmd.isEmpty ? "Bilinmeyen" : currentCmd
-                let execPath = pathCache[currentPID] ?? {
-                    let p = ProcessInspector.resolveExecPath(pid: currentPID, command: cmd, psMap: psMap)
-                    pathCache[currentPID] = p
-                    return p
-                }()
-                let info = ProcessInspector.classify(command: cmd, port: localPort, execPath: execPath)
-
-                map[key] = PortEntry(
-                    key: key,
-                    port: localPort,
-                    remoteEndpoint: remotePart,
-                    command: cmd,
-                    pid: currentPID,
-                    proto: currentProto,
-                    isPublic: isPublic,
-                    addresses: [localAddr, remotePart],
-                    execPath: execPath,
-                    explanation: info.explanation,
-                    isAppleSystem: info.isAppleSystem
+        if disks.isEmpty && devices.isEmpty {
+            addFullWidthView(buildEmptyView())
+        } else {
+            if !disks.isEmpty {
+                let header = buildSectionHeader(
+                    title: "BAĞLI HARİCİ DİSKLER",
+                    showEjectAll: disks.count >= 2
                 )
-            default:
-                break
-            }
-        }
-
-        return map.values.sorted {
-            let cmp = $0.command.localizedCaseInsensitiveCompare($1.command)
-            if cmp != .orderedSame { return cmp == .orderedAscending }
-            if $0.pid != $1.pid { return $0.pid < $1.pid }
-            return $0.port < $1.port
-        }
-    }
-
-    private static func unescapeLsofCommand(_ raw: String) -> String {
-        guard raw.contains("\\x") else { return raw }
-        var bytes: [UInt8] = []
-        var idx = raw.startIndex
-        while idx < raw.endIndex {
-            if raw[idx] == "\\",
-               let xIdx = raw.index(idx, offsetBy: 1, limitedBy: raw.endIndex),
-               xIdx < raw.endIndex, raw[xIdx] == "x",
-               let hexEnd = raw.index(idx, offsetBy: 4, limitedBy: raw.endIndex) {
-                let hex = raw[raw.index(after: xIdx)..<hexEnd]
-                if let byte = UInt8(hex, radix: 16) {
-                    bytes.append(byte)
-                    idx = hexEnd
-                    continue
+                addFullWidthView(header)
+                for disk in disks {
+                    addFullWidthView(buildDiskCard(disk))
                 }
             }
-            for b in String(raw[idx]).utf8 { bytes.append(b) }
-            idx = raw.index(after: idx)
-        }
-        return String(decoding: bytes, as: UTF8.self)
-    }
 
-    // MARK: - Icon Lookup
-
-    private func icon(for item: PortEntry) -> NSImage {
-        let cacheKey = item.execPath.isEmpty ? "pid:\(item.pid):\(item.command)" : item.execPath
-        if let cached = iconCache[cacheKey] {
-            return cached
-        }
-
-        var resolved: NSImage?
-        if let runningIcon = NSRunningApplication(processIdentifier: item.pid)?.icon {
-            resolved = runningIcon
-        } else if let bundlePath = ProcessInspector.appBundlePath(from: item.execPath),
-                  FileManager.default.fileExists(atPath: bundlePath) {
-            resolved = NSWorkspace.shared.icon(forFile: bundlePath)
-        } else if !item.execPath.isEmpty, FileManager.default.fileExists(atPath: item.execPath) {
-            resolved = NSWorkspace.shared.icon(forFile: item.execPath)
-        }
-
-        let finalIcon = resolved ?? fallbackIcon
-        iconCache[cacheKey] = finalIcon
-        return finalIcon
-    }
-
-    // MARK: - Filtering & Selection
-
-    private func applyFilter() {
-        let hideApple = (hideAppleCheckbox.state == .on)
-        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        filteredEntries = allEntries.filter { item in
-            if hideApple && item.isAppleSystem { return false }
-            guard !q.isEmpty else { return true }
-
-            if ":\(item.port)".contains(q) { return true }
-            if item.remoteEndpoint.lowercased().contains(q) { return true }
-            if item.command.lowercased().contains(q) { return true }
-            if item.explanation.lowercased().contains(q) { return true }
-            if item.execPath.lowercased().contains(q) { return true }
-            if String(item.pid).contains(q) { return true }
-            if item.proto.lowercased().contains(q) { return true }
-            if item.isAppleSystem && "apple sistemi".contains(q) { return true }
-            if item.isPublic && "wi-fi'a açık ağa açık".contains(q) { return true }
-            if !item.isPublic && "sadece bu mac yerel localhost".contains(q) { return true }
-            for addr in item.addresses where addr.lowercased().contains(q) { return true }
-            return false
-        }
-
-        tableView.reloadData()
-
-        if let prevKey = selectedEntryKey,
-           let newIdx = filteredEntries.firstIndex(where: { $0.key == prevKey }) {
-            tableView.selectRowIndexes(IndexSet(integer: newIdx), byExtendingSelection: false)
-        } else {
-            selectedEntryKey = nil
-        }
-        updateDetailCard()
-
-        let noun = (currentTab == .listening) ? "dinlenen port" : "aktif bağlantı"
-        if filteredEntries.count == allEntries.count {
-            countLabel.stringValue = "Toplam \(allEntries.count) \(noun)"
-        } else {
-            countLabel.stringValue = "\(filteredEntries.count) / \(allEntries.count) \(noun)"
-        }
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        applyFilter()
-    }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        let row = tableView.selectedRow
-        if row >= 0 && row < filteredEntries.count {
-            selectedEntryKey = filteredEntries[row].key
-        } else {
-            selectedEntryKey = nil
-        }
-        updateDetailCard()
-    }
-
-    private func updateDetailCard() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < filteredEntries.count else {
-            detailCard.isHidden = true
-            return
-        }
-        let item = filteredEntries[row]
-        detailCard.isHidden = false
-        detailCard.iconView.image = icon(for: item)
-
-        if currentTab == .listening {
-            detailCard.titleLabel.stringValue = "\(item.command) (PID \(item.pid)) — :\(item.port) (\(item.proto))"
-        } else {
-            detailCard.titleLabel.stringValue = "\(item.command) (PID \(item.pid)) — :\(item.port) → \(item.remoteEndpoint)"
-        }
-
-        detailCard.whatLabel.stringValue = "Ne işe yarar? \(item.explanation)"
-        if item.execPath.isEmpty {
-            let hiddenMsg = "Dosya yolu: Sistem tarafından gizli / erişilemiyor"
-            detailCard.pathLabel.stringValue = hiddenMsg
-            detailCard.pathLabel.toolTip = hiddenMsg
-            detailCard.revealButton.isEnabled = false
-        } else {
-            detailCard.pathLabel.stringValue = item.execPath
-            detailCard.pathLabel.toolTip = item.execPath
-            detailCard.revealButton.isEnabled = FileManager.default.fileExists(atPath: item.execPath)
-        }
-
-        if !item.isPublic {
-            detailCard.riskLabel.stringValue = "Risk durumu: Sadece bu bilgisayardan erişilebilir, dışarıya kapalı."
-            detailCard.riskLabel.textColor = .systemGreen
-        } else if currentTab == .listening {
-            detailCard.riskLabel.stringValue = "Risk durumu: Aynı Wi-Fi ağındaki cihazlar görebilir."
-            detailCard.riskLabel.textColor = .systemOrange
-        } else {
-            detailCard.riskLabel.stringValue = "Risk durumu: Dış sunucuyla (\(item.remoteEndpoint)) aktif bağlantı halinde."
-            detailCard.riskLabel.textColor = .systemOrange
-        }
-    }
-
-    private func canOpenInBrowser(_ item: PortEntry) -> Bool {
-        currentTab == .listening && item.proto.contains("TCP") && !item.isAppleSystem
-    }
-
-    private func setStatus(_ message: String) {
-        statusLabel.stringValue = message
-    }
-
-    private static func timeStamp() -> String {
-        var t = time(nil)
-        var tm = tm()
-        localtime_r(&t, &tm)
-        return String(format: "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec)
-    }
-
-    // MARK: - Actions
-
-    @objc private func revealSelectedInFinder() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < filteredEntries.count else { return }
-        let execPath = filteredEntries[row].execPath
-        guard !execPath.isEmpty else { return }
-        let targetPath = ProcessInspector.appBundlePath(from: execPath) ?? execPath
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: targetPath)])
-    }
-
-    @objc private func copyLocalIP() {
-        guard let ip = currentLocalIP else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(ip, forType: .string)
-        ipButton.title = "Yerel IP: Kopyalandı ✓"
-        setStatus("Panoya kopyalandı: \(ip)")
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self = self, let current = self.currentLocalIP else { return }
-            self.ipButton.title = "Yerel IP: \(current)"
-        }
-    }
-
-    @objc private func rowDoubleClicked() {
-        let row = tableView.clickedRow
-        guard row >= 0, row < filteredEntries.count else { return }
-        let item = filteredEntries[row]
-        guard canOpenInBrowser(item) else { return }
-        openInBrowser(port: item.port)
-    }
-
-    @objc private func openButtonClicked(_ sender: NSButton) {
-        let row = sender.tag
-        guard row >= 0, row < filteredEntries.count else { return }
-        let item = filteredEntries[row]
-        guard canOpenInBrowser(item) else { return }
-        openInBrowser(port: item.port)
-    }
-
-    private func openInBrowser(port: Int) {
-        guard let url = URL(string: "http://localhost:\(port)") else { return }
-        NSWorkspace.shared.open(url)
-        setStatus("Tarayıcıda açıldı: http://localhost:\(port)")
-    }
-
-    @objc private func killButtonClicked(_ sender: NSButton) {
-        let row = sender.tag
-        guard row >= 0, row < filteredEntries.count else { return }
-        let entry = filteredEntries[row]
-
-        if entry.isAppleSystem {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "\(entry.command) Kapatılsın mı?"
-            alert.informativeText = "Bu bir macOS sistem servisidir. Kapatırsanız AirDrop/AirPlay gibi özellikler geçici olarak durabilir. Devam edilsin mi?"
-            alert.addButton(withTitle: "Devam Et")
-            alert.addButton(withTitle: "Vazgeç")
-            alert.beginSheetModal(for: window) { [weak self] response in
-                if response == .alertFirstButtonReturn {
-                    self?.terminateProcess(entry: entry)
+            if !devices.isEmpty {
+                if !disks.isEmpty {
+                    let gap = NSView()
+                    gap.translatesAutoresizingMaskIntoConstraints = false
+                    gap.heightAnchor.constraint(equalToConstant: 4).isActive = true
+                    addFullWidthView(gap)
                 }
-            }
-            return
-        }
-
-        terminateProcess(entry: entry)
-    }
-
-    private func terminateProcess(entry: PortEntry) {
-        let pid = entry.pid
-        setStatus("\(entry.command) (PID \(pid)) kapatılıyor…")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if Darwin.kill(pid, SIGTERM) != 0 {
-                let err = errno
-                if err == EPERM {
-                    self?.killWithAdminPrivileges(pid: pid, name: entry.command)
-                } else if err == ESRCH {
-                    DispatchQueue.main.async {
-                        self?.setStatus("\(entry.command) zaten kapanmış")
-                        self?.refreshPorts()
-                    }
-                } else {
-                    DispatchQueue.main.async {
-                        self?.setStatus("Kapatma hatası (kod: \(err))")
-                    }
-                }
-                return
-            }
-
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                if Darwin.kill(pid, 0) == 0 {
-                    if Darwin.kill(pid, SIGKILL) != 0 && errno == EPERM {
-                        self?.killWithAdminPrivileges(pid: pid, name: entry.command)
-                        return
-                    }
-                }
-                DispatchQueue.main.async {
-                    self?.setStatus("\(entry.command) (:\(entry.port)) kapatıldı")
-                    self?.refreshPorts()
+                addFullWidthView(buildSectionHeader(title: "USB / THUNDERBOLT CİHAZLARI", showEjectAll: false))
+                for dev in devices {
+                    addFullWidthView(buildDeviceCard(dev))
                 }
             }
         }
+
+        contentStack.layoutSubtreeIfNeeded()
+        let fittingHeight = contentStack.fittingSize.height
+        let clamped = min(max(fittingHeight, 108), 420)
+        scrollConstraint?.constant = clamped
+        preferredContentSize = NSSize(width: 332, height: clamped + 44)
     }
 
-    private func killWithAdminPrivileges(pid: pid_t, name: String) {
-        let script = "do shell script \"kill -9 \(pid)\" with administrator privileges"
-        let ok = Self.runOsascript(script)
-        DispatchQueue.main.async { [weak self] in
-            if ok {
-                self?.setStatus("\(name) (PID \(pid)) yönetici yetkisiyle kapatıldı")
-                self?.refreshPorts()
-            } else {
-                self?.setStatus("İşlem iptal edildi veya yetki verilmedi")
-            }
+    private func buildSectionHeader(title: String, showEjectAll: Bool) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let lbl = NSTextField(labelWithString: title)
+        lbl.font = .systemFont(ofSize: 10, weight: .bold)
+        lbl.textColor = Theme.textSecondary
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        row.addArrangedSubview(lbl)
+        row.addArrangedSubview(spacer)
+
+        if showEjectAll {
+            let btn = ActionButton(title: "Tümünü Çıkar", target: self, action: #selector(tapEjectAll))
+            row.addArrangedSubview(btn)
         }
+        return row
     }
 
-    @objc private func flushDNS() {
-        dnsButton.isEnabled = false
-        setStatus("DNS önbelleği temizleniyor…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let script = "do shell script \"dscacheutil -flushcache; killall -HUP mDNSResponder\" with administrator privileges"
-            let ok = Self.runOsascript(script)
-            DispatchQueue.main.async {
-                self?.dnsButton.isEnabled = true
-                self?.setStatus(ok ? "DNS önbelleği temizlendi" : "DNS temizleme iptal edildi")
-            }
+    private func buildDiskCard(_ disk: ExternalDisk) -> NSView {
+        let card = DiskCardView()
+        card.volumeURL = disk.url
+        card.onOpenVolume = { [weak self] url in
+            self?.onOpenDisk?(url)
         }
-    }
+        card.translatesAutoresizingMaskIntoConstraints = false
 
-    private static func runOsascript(_ script: String) -> Bool {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            return proc.terminationStatus == 0
-        } catch {
-            return false
+        let icon = NSImageView()
+        if let img = NSImage(systemSymbolName: "externaldrive.fill", accessibilityDescription: nil) {
+            icon.image = img.withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
         }
-    }
+        icon.contentTintColor = Theme.iceBlue
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-    // MARK: - NSTableViewDataSource & Delegate
+        let nameLabel = NSTextField(labelWithString: disk.name)
+        nameLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        nameLabel.textColor = Theme.textPrimary
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        filteredEntries.count
-    }
+        let titleRow = NSStackView(views: [nameLabel])
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 6
+        titleRow.translatesAutoresizingMaskIntoConstraints = false
 
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row < filteredEntries.count, let colID = tableColumn?.identifier.rawValue else { return nil }
-        let item = filteredEntries[row]
-
-        switch colID {
-        case "command":
-            let identifier = NSUserInterfaceItemIdentifier("AppCell")
-            let cell = (tableView.makeView(withIdentifier: identifier, owner: nil) as? AppCellView) ?? {
-                let v = AppCellView()
-                v.identifier = identifier
-                return v
-            }()
-            cell.iconView.image = icon(for: item)
-            cell.titleField.stringValue = item.command
-            cell.subtitleField.stringValue = item.explanation
-            cell.toolTip = item.execPath.isEmpty ? "\(item.command) — \(item.explanation)" : "\(item.command)\n\(item.explanation)\n\(item.execPath)"
-            return cell
-
-        case "pid":
-            let cell = makeTextCell(id: colID, font: .monospacedDigitSystemFont(ofSize: 12, weight: .regular), color: .secondaryLabelColor)
-            cell.textField?.stringValue = "\(item.pid)"
-            return cell
-
-        case "endpoint":
-            let font: NSFont = (currentTab == .listening)
-                ? .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
-                : .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-            let cell = makeTextCell(id: colID, font: font, color: .controlAccentColor)
-            if currentTab == .listening {
-                cell.textField?.stringValue = ":\(item.port)"
-                cell.textField?.toolTip = "Adresler: \(item.addresses.sorted().joined(separator: ", "))"
-            } else {
-                let text = ":\(item.port) → \(item.remoteEndpoint)"
-                cell.textField?.stringValue = text
-                cell.textField?.toolTip = text
-            }
-            return cell
-
-        case "access":
-            let identifier = NSUserInterfaceItemIdentifier("BadgeCell")
-            let badge = (tableView.makeView(withIdentifier: identifier, owner: nil) as? BadgeCellView) ?? {
-                let v = BadgeCellView()
-                v.identifier = identifier
-                return v
-            }()
-
-            badge.protoField.stringValue = " \(item.proto) "
-            badge.protoField.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-            badge.protoField.textColor = .secondaryLabelColor
-
-            if item.isAppleSystem {
-                badge.systemBadge.isHidden = false
-                badge.systemBadge.stringValue = " Apple Sistemi "
-                badge.systemBadge.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.16).cgColor
-                badge.systemBadge.textColor = .systemBlue
-            } else {
-                badge.systemBadge.isHidden = true
-            }
-
-            if item.isPublic {
-                badge.scopeBadge.stringValue = (currentTab == .listening) ? " Wi-Fi'a Açık " : " Dış Ağ "
-                badge.scopeBadge.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.16).cgColor
-                badge.scopeBadge.textColor = .systemOrange
-            } else {
-                badge.scopeBadge.stringValue = " Sadece Bu Mac "
-                badge.scopeBadge.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.16).cgColor
-                badge.scopeBadge.textColor = .systemGreen
-            }
-            return badge
-
-        case "actions":
-            let identifier = NSUserInterfaceItemIdentifier("ActionCell")
-            let actionCell = (tableView.makeView(withIdentifier: identifier, owner: nil) as? ActionCellView) ?? {
-                let v = ActionCellView()
-                v.identifier = identifier
-                return v
-            }()
-            let showOpen = canOpenInBrowser(item)
-            actionCell.openButton.isHidden = !showOpen
-            actionCell.openButton.isEnabled = showOpen
-            actionCell.openButton.tag = row
-            actionCell.openButton.target = self
-            actionCell.openButton.action = #selector(openButtonClicked(_:))
-
-            actionCell.killButton.tag = row
-            actionCell.killButton.target = self
-            actionCell.killButton.action = #selector(killButtonClicked(_:))
-            return actionCell
-
-        default:
-            return nil
+        if let fs = disk.fsType {
+            let fsPill = makeBadge(text: fs, fg: Theme.textSecondary, bg: Theme.fsFill)
+            fsPill.setContentHuggingPriority(.required, for: .horizontal)
+            fsPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+            titleRow.addArrangedSubview(fsPill)
         }
+
+        let ejectBtn = ActionButton(title: "⏏ Çıkar", target: self, action: #selector(tapEjectSingle(_:)))
+        ejectBtn.payloadURL = disk.url
+        ejectBtn.setContentHuggingPriority(.required, for: .horizontal)
+        ejectBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        card.excludedView = ejectBtn
+
+        let capLabel = NSTextField(labelWithString: disk.capacityText)
+        capLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        capLabel.textColor = Theme.textSecondary
+
+        let bodyStack = NSStackView(views: [titleRow, capLabel])
+        bodyStack.orientation = .vertical
+        bodyStack.alignment = .leading
+        bodyStack.spacing = 4
+        bodyStack.translatesAutoresizingMaskIntoConstraints = false
+
+        var progressBar: UsageProgressBar?
+        if let ratio = disk.usedRatio {
+            let bar = UsageProgressBar(ratio: ratio)
+            bodyStack.addArrangedSubview(bar)
+            progressBar = bar
+        }
+
+        if disk.speedBadge != nil || disk.powerText != nil {
+            let badgeRow = NSStackView()
+            badgeRow.orientation = .horizontal
+            badgeRow.alignment = .centerY
+            badgeRow.spacing = 6
+            badgeRow.translatesAutoresizingMaskIntoConstraints = false
+
+            if let speed = disk.speedBadge {
+                badgeRow.addArrangedSubview(makeBadge(
+                    text: speed,
+                    fg: Theme.iceBlue,
+                    bg: Theme.iceBlueFill,
+                    border: Theme.iceBlueBorder
+                ))
+            }
+            if let power = disk.powerText {
+                badgeRow.addArrangedSubview(makeBadge(
+                    text: "⚡ \(power)",
+                    fg: Theme.textSecondary,
+                    bg: Theme.powerFill
+                ))
+            }
+            bodyStack.addArrangedSubview(badgeRow)
+        }
+
+        card.addSubview(icon)
+        card.addSubview(bodyStack)
+        card.addSubview(ejectBtn)
+
+        var constraints: [NSLayoutConstraint] = [
+            icon.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            icon.topAnchor.constraint(equalTo: card.topAnchor, constant: 11),
+            icon.widthAnchor.constraint(equalToConstant: 20),
+
+            ejectBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            ejectBtn.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+
+            bodyStack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            bodyStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            bodyStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            bodyStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -9),
+
+            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: ejectBtn.leadingAnchor, constant: -8),
+            capLabel.trailingAnchor.constraint(lessThanOrEqualTo: ejectBtn.leadingAnchor, constant: -8)
+        ]
+        if let bar = progressBar {
+            constraints.append(bar.widthAnchor.constraint(equalTo: bodyStack.widthAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+        return card
     }
 
-    private func makeTextCell(id: String, font: NSFont, color: NSColor) -> NSTableCellView {
-        let identifier = NSUserInterfaceItemIdentifier("Cell_\(id)")
-        if let existing = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView {
-            existing.textField?.font = font
-            existing.textField?.textColor = color
-            return existing
+    private func buildDeviceCard(_ dev: USBDeviceInfo) -> NSView {
+        let card = CardView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let icon = NSImageView()
+        if let img = NSImage(systemSymbolName: "cable.connector.horizontal", accessibilityDescription: nil) {
+            icon.image = img.withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
         }
-        let cell = NSTableCellView()
-        cell.identifier = identifier
-        let tf = NSTextField(labelWithString: "")
-        tf.font = font
-        tf.textColor = color
-        tf.lineBreakMode = .byTruncatingMiddle
-        tf.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(tf)
-        cell.textField = tf
+        icon.contentTintColor = Theme.iceBlue
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let titleText = if let vendor = dev.vendor { "\(dev.name) · \(vendor)" } else { dev.name }
+        let nameLabel = NSTextField(labelWithString: titleText)
+        nameLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        nameLabel.textColor = Theme.textPrimary
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let badgeRow = NSStackView()
+        badgeRow.orientation = .horizontal
+        badgeRow.alignment = .centerY
+        badgeRow.spacing = 6
+        badgeRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let speedPill = makeBadge(
+            text: dev.speedBadge,
+            fg: Theme.iceBlue,
+            bg: Theme.iceBlueFill,
+            border: Theme.iceBlueBorder
+        )
+        badgeRow.addArrangedSubview(speedPill)
+
+        if let power = dev.powerText {
+            let powerPill = makeBadge(
+                text: "⚡ \(power)",
+                fg: Theme.textSecondary,
+                bg: Theme.powerFill
+            )
+            badgeRow.addArrangedSubview(powerPill)
+        }
+
+        let vStack = NSStackView(views: [nameLabel, badgeRow])
+        vStack.orientation = .vertical
+        vStack.alignment = .leading
+        vStack.spacing = 5
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+
+        card.addSubview(icon)
+        card.addSubview(vStack)
+
         NSLayoutConstraint.activate([
-            tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-            tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-            tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            icon.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            icon.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 20),
+
+            vStack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8)
         ])
-        return cell
+        return card
     }
+
+    private func buildEmptyView() -> NSView {
+        let wrap = NSView()
+        wrap.translatesAutoresizingMaskIntoConstraints = false
+
+        let icon = NSImageView()
+        if let img = NSImage(systemSymbolName: "cable.connector", accessibilityDescription: nil) {
+            icon.image = img.withSymbolConfiguration(.init(pointSize: 22, weight: .regular))
+        }
+        icon.contentTintColor = Theme.textSecondary
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: "Bağlı harici cihaz yok")
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = Theme.textSecondary
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        wrap.addSubview(icon)
+        wrap.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            wrap.heightAnchor.constraint(equalToConstant: 88),
+            icon.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+            icon.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 16),
+            label.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+            label.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 8)
+        ])
+        return wrap
+    }
+
+    private func makeIconButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
+        let btn = NSButton()
+        btn.isBordered = false
+        btn.bezelStyle = .inline
+        btn.toolTip = tooltip
+        btn.target = self
+        btn.action = action
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
+            btn.image = img.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        }
+        btn.contentTintColor = Theme.textSecondary
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: 22),
+            btn.heightAnchor.constraint(equalToConstant: 22)
+        ])
+        return btn
+    }
+
+    @objc private func tapRefresh() {
+        onRefreshRequested?()
+    }
+
+    @objc private func tapSettings(_ sender: NSButton) {
+        onShowMenuRequested?(sender)
+    }
+
+    @objc private func tapEjectSingle(_ sender: ActionButton) {
+        guard let url = sender.payloadURL else { return }
+        onEjectDisk?(url)
+    }
+
+    @objc private func tapEjectAll() {
+        onEjectAllDisks?()
+    }
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 // MARK: - AppDelegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var mainController: MainWindowController?
+    private let hideWhenEmptyKey = "hideIconWhenEmpty"
+
+    private var statusItem: NSStatusItem!
+    private let popover = NSPopover()
+    private let popoverVC = PopoverViewController()
+    private let monitor = HardwareMonitor()
+
+    private var disks: [ExternalDisk] = []
+    private var devices: [USBDeviceInfo] = []
+
+    private var hideIconWhenEmpty: Bool {
+        get { UserDefaults.standard.bool(forKey: hideWhenEmptyKey) }
+        set { UserDefaults.standard.set(newValue, forKey: hideWhenEmptyKey) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupMainMenu()
-        let controller = MainWindowController()
-        mainController = controller
-        controller.window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        controller.refreshPorts()
+        setupStatusItem()
+        setupPopover()
+
+        monitor.onChange = { [weak self] in
+            self?.refreshHardware()
+        }
+        monitor.start()
+        refreshHardware()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "com.skyeso.portgec.statusItem"
+        if let button = statusItem.button {
+            if let img = NSImage(systemSymbolName: "cable.connector", accessibilityDescription: "Portgeç") {
+                img.isTemplate = true
+                button.image = img
+            } else {
+                button.title = "Portgeç"
+            }
+            button.target = self
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
     }
 
-    private func setupMainMenu() {
-        let mainMenu = NSMenu()
+    private func setupPopover() {
+        popover.contentViewController = popoverVC
+        popover.behavior = .transient
+        popover.animates = true
+        popover.appearance = NSAppearance(named: .darkAqua)
 
-        // App Menu
-        let appMenuItem = NSMenuItem()
-        mainMenu.addItem(appMenuItem)
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Portgeç Hakkında", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Portgeç'ten Çık", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appMenuItem.submenu = appMenu
+        popoverVC.onRefreshRequested = { [weak self] in
+            self?.refreshHardware()
+        }
+        popoverVC.onEjectDisk = { [weak self] url in
+            self?.ejectDisk(at: url)
+        }
+        popoverVC.onEjectAllDisks = { [weak self] in
+            self?.ejectAllDisks()
+        }
+        popoverVC.onOpenDisk = { [weak self] url in
+            NSWorkspace.shared.open(url)
+            self?.popover.performClose(nil)
+        }
+        popoverVC.onShowMenuRequested = { [weak self] anchor in
+            guard let self else { return }
+            let menu = self.buildContextMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
+        }
+    }
 
-        // Edit Menu
-        let editMenuItem = NSMenuItem()
-        mainMenu.addItem(editMenuItem)
-        let editMenu = NSMenu(title: "Düzen")
-        editMenu.addItem(withTitle: "Kes", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Kopyala", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Yapıştır", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Tümünü Seç", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editMenuItem.submenu = editMenu
+    func refreshHardware() {
+        let snapshot = HardwareScanner.fetchHardwareSnapshot()
+        disks = snapshot.disks
+        devices = snapshot.nonDiskUSBDevices
 
-        // View Menu
-        let viewMenuItem = NSMenuItem()
-        mainMenu.addItem(viewMenuItem)
-        let viewMenu = NSMenu(title: "Görünüm")
-        viewMenu.addItem(withTitle: "Yenile", action: #selector(MainWindowController.refreshPorts), keyEquivalent: "r")
-        viewMenu.addItem(withTitle: "Ara", action: #selector(MainWindowController.focusSearch), keyEquivalent: "f")
-        viewMenuItem.submenu = viewMenu
+        if hideIconWhenEmpty {
+            let shouldBeVisible = !(disks.isEmpty && devices.isEmpty)
+            if statusItem.isVisible != shouldBeVisible {
+                if !shouldBeVisible && popover.isShown {
+                    popover.performClose(nil)
+                }
+                statusItem.isVisible = shouldBeVisible
+            }
+        }
 
-        NSApp.mainMenu = mainMenu
+        if popover.isShown || popoverVC.isViewLoaded {
+            popoverVC.render(disks: disks, devices: devices)
+        }
+    }
+
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover(sender)
+            return
+        }
+
+        let isRightClick = (event.type == .rightMouseUp) || event.modifierFlags.contains(.control)
+        if isRightClick {
+            if popover.isShown { popover.performClose(nil) }
+            let menu = buildContextMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        } else {
+            togglePopover(sender)
+        }
+    }
+
+    private func togglePopover(_ button: NSStatusBarButton) {
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            _ = popoverVC.view
+            refreshHardware()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let refreshItem = NSMenuItem(title: "Yenile", action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        let hideEmptyItem = NSMenuItem(title: "Boşken İkonu Gizle", action: #selector(menuToggleHideEmpty), keyEquivalent: "")
+        hideEmptyItem.target = self
+        hideEmptyItem.state = hideIconWhenEmpty ? .on : .off
+        menu.addItem(hideEmptyItem)
+
+        let loginItem = NSMenuItem(title: "Oturum Açıldığında Başlat", action: #selector(menuToggleLoginItem), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        menu.addItem(loginItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Çıkış", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        return menu
+    }
+
+    @objc private func menuRefresh() {
+        refreshHardware()
+    }
+
+    @objc private func menuToggleHideEmpty() {
+        hideIconWhenEmpty.toggle()
+        if !hideIconWhenEmpty, !statusItem.isVisible {
+            statusItem.isVisible = true
+        }
+        refreshHardware()
+    }
+
+    @objc private func menuToggleLoginItem() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Oturum Açılış Ayarı Güncellenemedi"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
+    }
+
+    @objc private func menuQuit() {
+        NSApp.terminate(nil)
+    }
+
+    private func ejectDisk(at url: URL) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+                DispatchQueue.main.async { self?.refreshHardware() }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.refreshHardware()
+                    let alert = NSAlert()
+                    alert.messageText = "Disk Çıkarılamadı"
+                    alert.informativeText = "\"\(url.lastPathComponent)\" şu anda kullanımda olabilir.\n\(error.localizedDescription)"
+                    alert.alertStyle = .warning
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
+    private func ejectAllDisks() {
+        let targets = disks.map(\.url)
+        guard !targets.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failed: [String] = []
+            for url in targets {
+                do {
+                    try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+                } catch {
+                    failed.append(url.lastPathComponent)
+                }
+            }
+            DispatchQueue.main.async {
+                self?.refreshHardware()
+                if !failed.isEmpty {
+                    let alert = NSAlert()
+                    alert.messageText = "Bazı Diskler Çıkarılamadı"
+                    alert.informativeText = "Kullanımda olan birimler: \(failed.joined(separator: ", "))"
+                    alert.alertStyle = .warning
+                    alert.runModal()
+                }
+            }
+        }
     }
 }
 
+// MARK: - Entry Point
+
+ensureSingleInstance()
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

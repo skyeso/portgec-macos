@@ -1,6 +1,9 @@
 # Portgeç
-Saf AppKit tabanlı, sıfır arka plan tüketimli macOS port ve ağ bağlantısı yöneticisi (v0.2).
+
+IOKit & DiskArbitration tabanlı, sıfır yüklü harici disk ve USB/Thunderbolt menü çubuğu aracı.
+
+## Kurulum
 
 ```bash
-brew tap skyeso/tap && brew install --cask skyeso/tap/portgec
+brew install --cask skyeso/tap/portgec
 ```

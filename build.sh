@@ -2,21 +2,25 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-ARCH="$(uname -m)"
+
+ARCH=$(uname -m)
 APP_DIR="build/Portgeç.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
 
-rm -rf build
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR"
 
-cp Info.plist "$APP_DIR/Contents/Info.plist"
-cp AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
-printf "APPL????" > "$APP_DIR/Contents/PkgInfo"
+cp Info.plist "$CONTENTS_DIR/Info.plist"
 
 swiftc -O \
-    -target "${ARCH}-apple-macos12.0" \
-    -framework AppKit \
+    -target "${ARCH}-apple-macos13.0" \
+    -framework Cocoa \
+    -framework IOKit \
+    -framework DiskArbitration \
+    -framework ServiceManagement \
     Sources/main.swift \
-    -o "$APP_DIR/Contents/MacOS/Portgec"
+    -o "$MACOS_DIR/Portgec"
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
-echo "Derleme tamamlandı: $APP_DIR"
+codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+xattr -cr "$APP_DIR"
